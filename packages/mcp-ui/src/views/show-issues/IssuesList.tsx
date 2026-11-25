@@ -8,7 +8,8 @@ import { type IssueKey, type IssueSummary, issueKey } from './issues-schema';
 export type ListContent =
   /** The tool call that opened the view gave no list. */
   | { status: 'unavailable'; reason: string }
-  | { status: 'loading' }
+  /** A page of placeholder rows, `rows` of them. */
+  | { status: 'loading'; rows: number }
   | { status: 'failed'; message: string }
   /**
    * No issues. With `incompleteChecks`, some checks couldn't be read, so an
@@ -24,43 +25,39 @@ export type ListContent =
 
 /**
  * One view page of issues, or what stands in for it: loading rows, the
- * error, or the empty state. Once the list has more than one
- * page (`reserve`), it keeps a full page's height, so a short last page
+ * error, or the empty state. Once the list has more than one page, it keeps
+ * a full page's height (`reserve`, the rows per page), so a short last page
  * doesn't make the chat jump.
  */
 export function IssuesList({
   content,
-  pageSize,
   reserve,
 }: {
   content: ListContent;
-  pageSize: number;
-  reserve: boolean;
+  reserve?: number;
 }) {
   return (
     <ul
       className="issues-list"
-      data-reserve={reserve}
-      style={{ '--sb-view-show-issues-page-size': pageSize } as CSSProperties}
+      data-reserve={reserve !== undefined}
+      style={
+        reserve === undefined
+          ? undefined
+          : ({ '--sb-view-show-issues-page-size': reserve } as CSSProperties)
+      }
     >
-      <ListItems content={content} pageSize={pageSize} />
+      <ListItems content={content} />
     </ul>
   );
 }
 
 /** The list's items for its content. */
-function ListItems({
-  content,
-  pageSize,
-}: {
-  content: ListContent;
-  pageSize: number;
-}) {
+function ListItems({ content }: { content: ListContent }) {
   switch (content.status) {
     case 'unavailable':
       return <UnavailableStatus reason={content.reason} />;
     case 'loading':
-      return <LoadingRows count={pageSize} />;
+      return <LoadingRows count={content.rows} />;
     case 'failed':
       return <FailedStatus {...content} />;
     case 'empty':

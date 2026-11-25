@@ -14,12 +14,10 @@ export const reviewLabel = (count: number) =>
  */
 export function SelectionBar({
   count,
-  handoff,
   action,
   onClear,
 }: {
   count: number;
-  handoff: Handoff;
   action: ReviewAction;
   onClear: () => void;
 }) {
@@ -28,11 +26,13 @@ export function SelectionBar({
       <div data-slot="actions">
         {count > 0 && <SelectedCount count={count} onClear={onClear} />}
         {action.kind === 'message' && (
-          <ReviewButton count={count} handoff={handoff} {...action} />
+          <ReviewButton count={count} {...action} />
         )}
       </div>
       {action.kind === 'hint' && <ReviewHint {...action} />}
-      <HandoffResult handoff={handoff} count={count} />
+      {action.kind === 'message' && (
+        <HandoffResult handoff={action.handoff} count={count} />
+      )}
     </div>
   );
 }
@@ -60,10 +60,7 @@ function ReviewButton({
   count,
   handoff,
   review,
-}: {
-  count: number;
-  handoff: Handoff;
-} & Extract<ReviewAction, { kind: 'message' }>) {
+}: { count: number } & Extract<ReviewAction, { kind: 'message' }>) {
   const sending = handoff.status === 'sending';
   return (
     <button

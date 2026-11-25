@@ -7,11 +7,12 @@
  * the message in state for the components to draw.
  */
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
+import { ToolCallError } from '../../shared/call-tool';
 import { MessageTooLongError } from '../../shared/message-limits';
 import { useMachine } from '../../shared/use-machine';
 import type { McpView } from '../../shared/use-mcp-view';
 import { useSupersession } from '../../shared/use-supersession';
-import type { Handoff, HandoffEvent } from './handoff';
+import type { HandoffEvent, ReviewAction } from './handoff';
 import { fetchIssuesPage } from './issues-client';
 import {
   type Event,
@@ -28,6 +29,7 @@ import {
   parseViewData,
 } from './issues-schema';
 import { reviewIssuesPrompt } from './prompts';
+import type { Reload } from './refresh-tool';
 import { type Selection, selectionContext } from './selection';
 import {
   initialViewState,
@@ -62,43 +64,69 @@ const NO_MESSAGES_MESSAGE = "This host can't take messages from the view.";
 const errorMessage = (err: unknown) =>
   err instanceof Error ? err.message : String(err);
 
-export type ActiveIssuesView = {
-  status: 'active';
-  type: IssueType;
-  listing: Listing;
+/** How a page fetch ended, as the event the list machine gets. */
+type PageOutcome = Extract<Event, { type: 'pageLoaded' | 'pageFailed' }>;
+
+/** The issues in a ready listing, if known: the total, or all are loaded. */
+function listingCount(listing: Listing) {
+  if (listing.status !== 'ready') return undefined;
+  return (
+    listing.total ??
+    (listing.tail.status === 'end' ? listing.items.length : undefined)
+  );
+}
+
+/** The list as drawn, or why there is none. */
+export type ListView =
   /**
-   * Why the tool call that opened the view gave no list: it failed, was
+   * The tool call that opened the view gave no list: it failed, was
    * cancelled, or its result couldn't be read. Only while nothing has
    * replaced it (a refresh does).
    */
-  unavailable?: string;
-  /** The rows of the visible page, and where it sits. */
-  visiblePage: PageWindow;
-  pageSize: number;
-  /** The list has more than one page, so it keeps a full page's height. */
-  multiPage: boolean;
+  | { status: 'unavailable'; reason: string }
+  | {
+      status: 'listed';
+      listing: Listing;
+      /** The rows of the visible page, and where it sits. */
+      visiblePage: PageWindow;
+      /** The list has more than one page, so it keeps a full page's height. */
+      multiPage: boolean;
+      /** Rows per view page. */
+      pageSize: number;
+      previous: () => void;
+      next: () => void;
+    };
+
+/** What the host lets the view load from the server. */
+export type ServerAccess =
+  /** The host can call tools. */
+  | {
+      kind: 'tools';
+      /** Reloads from the first page: the way out of any failed load. */
+      refresh: () => void;
+      /**
+       * Refreshes as the button does, and settles once the first page is
+       * in, with the counts before and after (for `refresh_issues_view`).
+       */
+      reload: Reload;
+    }
   /**
-   * More issues exist than were delivered, and this host can't load them.
-   * `total` is absent when the server didn't send it.
+   * It can't: the delivered issues are all the view will have. `partial`
+   * when more exist than were delivered (`total` is absent when the server
+   * didn't send it).
    */
-  partial?: { shown: number; total?: number };
-  /** Loading the first page or the next one. */
-  busy: boolean;
+  | { kind: 'delivered'; partial?: { shown: number; total?: number } };
+
+export type ActiveIssuesView = {
+  status: 'active';
+  type: IssueType;
+  list: ListView;
   selection: Selection;
-  handoff: Handoff;
-  /** Whether the host sees the selection (`updateModelContext`). */
-  sharesSelection: boolean;
-  previous: () => void;
-  next: () => void;
   toggle: (issue: IssueSummary) => void;
   clear: () => void;
-  /** Reloads from the first page. Undefined when the host can't call tools. */
-  refresh: (() => void) | undefined;
-  /**
-   * Hands the selected issues to the assistant. Undefined when the host
-   * can't take messages from the view.
-   */
-  review: (() => void) | undefined;
+  server: ServerAccess;
+  /** How the selected issues reach the assistant on this host. */
+  review: ReviewAction;
 };
 
 /**
@@ -141,11 +169,10 @@ export function useIssues(view: McpView<unknown>, type: IssueType): IssuesView {
     delivered?.result?.data.context ??
     (projectId ? { project: { id: projectId } } : undefined);
 
-  /** Reads one page from the server and reports back to the list machine. */
-  async function loadPage(request: PageRequest, send: (event: Event) => void) {
+  /** Reads one page from the server, as the event for the list machine. */
+  async function readPage(request: PageRequest): Promise<PageOutcome> {
     if (!callTool) {
-      send({ type: 'pageFailed', request, message: NO_TOOL_CALLS_MESSAGE });
-      return;
+      return { type: 'pageFailed', request, message: NO_TOOL_CALLS_MESSAGE };
     }
     try {
       const { page, dropped } = await fetchIssuesPage(callTool, {
@@ -153,11 +180,19 @@ export function useIssues(view: McpView<unknown>, type: IssueType): IssuesView {
         cursor: request.cursor,
         projectId,
       });
-      send({ type: 'pageLoaded', request, page, dropped });
+      return { type: 'pageLoaded', request, page, dropped };
     } catch (err) {
-      send({ type: 'pageFailed', request, message: errorMessage(err) });
+      return {
+        type: 'pageFailed',
+        request,
+        message: errorMessage(err),
+        code: err instanceof ToolCallError ? err.code : undefined,
+      };
     }
   }
+
+  // The first-page fetch in flight, if any, for a reload to wait on.
+  const firstPage = useRef<Promise<PageOutcome>>(undefined);
 
   /** Builds the prompt for `issues` and sends it as the user. */
   async function handOff(
@@ -187,11 +222,19 @@ export function useIssues(view: McpView<unknown>, type: IssueType): IssuesView {
     initialViewState(type),
     (effect, send) => {
       switch (effect.type) {
-        case 'fetchPage':
-          void loadPage(effect.request, (event) =>
-            send({ type: 'list', event })
-          );
+        case 'fetchPage': {
+          const loading = readPage(effect.request).then((event) => {
+            send({ type: 'list', event });
+            return event;
+          });
+          if (effect.request.cursor === null) {
+            firstPage.current = loading;
+            void loading.then(() => {
+              if (firstPage.current === loading) firstPage.current = undefined;
+            });
+          }
           break;
+        }
         case 'sendMessage':
           void handOff(effect.issues, (event) =>
             send({ type: 'handoff', event })
@@ -283,45 +326,77 @@ export function useIssues(view: McpView<unknown>, type: IssueType): IssuesView {
     sendList({ type: 'refresh' });
   };
 
-  const unavailable =
-    listing.status === 'loading' && !listing.request
-      ? toolCall.status === 'error'
-        ? toolCall.message
-        : toolCall.status === 'cancelled'
-          ? (toolCall.reason ?? CANCELLED_MESSAGE)
-          : delivered?.error
-      : undefined;
+  const reload: Reload = async () => {
+    const before = listingCount(listing);
+    startOver();
+    // The refresh's fetch, or the first-page fetch already in flight.
+    const loading = firstPage.current;
+    if (!loading) throw new Error('The issues view did not reload.');
+    const outcome = await loading;
+    if (outcome.type === 'pageFailed') throw new Error(outcome.message);
+    const { page } = outcome;
+    return {
+      before,
+      after:
+        page.total ??
+        (page.next_cursor === null ? page.issues.length : undefined),
+    };
+  };
+
+  /** Why the tool call that opened the view gave no list, while none replaced it. */
+  const unavailableReason = () => {
+    if (listing.status !== 'loading' || listing.request) return undefined;
+    if (toolCall.status === 'error') return toolCall.message;
+    if (toolCall.status === 'cancelled') {
+      return toolCall.reason ?? CANCELLED_MESSAGE;
+    }
+    return delivered?.error;
+  };
+  const reason = unavailableReason();
+  const list: ListView =
+    reason === undefined
+      ? {
+          status: 'listed',
+          listing,
+          visiblePage,
+          multiPage,
+          pageSize,
+          previous: () => setPage(Math.max(0, visiblePage.page - 1)),
+          next: () => setPage(visiblePage.page + 1),
+        }
+      : { status: 'unavailable', reason };
+
+  const server: ServerAccess = callTool
+    ? { kind: 'tools', refresh: startOver, reload }
+    : {
+        kind: 'delivered',
+        partial:
+          listing.status === 'ready' && listing.tail.status !== 'end'
+            ? { shown: listing.items.length, total: listing.total }
+            : undefined,
+      };
+
+  const review: ReviewAction = sendMessage
+    ? {
+        kind: 'message',
+        handoff: state.handoff,
+        review: () =>
+          send({
+            type: 'handoff',
+            event: { type: 'send', issues: [...state.selection.values()] },
+          }),
+      }
+    : { kind: 'hint', sharesSelection: !!updateModelContext };
 
   return {
     status: 'active',
     type,
-    listing,
-    unavailable,
-    visiblePage,
-    pageSize,
-    multiPage,
-    partial:
-      !callTool && listing.status === 'ready' && listing.tail.status !== 'end'
-        ? { shown: listing.items.length, total: listing.total }
-        : undefined,
-    busy:
-      (listing.status === 'loading' && !unavailable) ||
-      (listing.status === 'ready' && listing.tail.status === 'loading'),
+    list,
     selection: state.selection,
-    handoff: state.handoff,
-    sharesSelection: !!updateModelContext,
-    previous: () => setPage(Math.max(0, visiblePage.page - 1)),
-    next: () => setPage(visiblePage.page + 1),
     toggle: (issue) =>
       send({ type: 'selection', event: { type: 'toggled', issue } }),
     clear: () => send({ type: 'selection', event: { type: 'cleared' } }),
-    refresh: callTool && startOver,
-    review:
-      sendMessage &&
-      (() =>
-        send({
-          type: 'handoff',
-          event: { type: 'send', issues: [...state.selection.values()] },
-        })),
+    server,
+    review,
   };
 }

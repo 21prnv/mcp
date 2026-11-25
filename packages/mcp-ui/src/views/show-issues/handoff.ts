@@ -18,8 +18,11 @@ export type Handoff =
 
 /** How the user hands the selected issues to the assistant on this host. */
 export type ReviewAction =
-  /** The host takes messages from the view: Review sends one. */
-  | { kind: 'message'; review: () => void }
+  /**
+   * The host takes messages from the view: Review sends one. `handoff` is
+   * how the last one went.
+   */
+  | { kind: 'message'; handoff: Handoff; review: () => void }
   /**
    * It doesn't: a hint says to ask in the chat. `sharesSelection` when the
    * host shows the assistant the selection (`updateModelContext`).
